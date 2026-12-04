@@ -22,6 +22,140 @@ input,select,textarea{background:var(--bg);color:var(--tx);border:1px solid var(
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}.st{text-align:center;padding:10px;border:1px solid var(--bd);border-radius:10px}.st b{display:block;font-size:24px}
 .lg{max-width:360px;margin:60px auto}.lg input{width:100%;margin-bottom:10px}
 </style></head><body><div class="w" id="app"></div>
+<script type="text/plain" id="sql">
+-- ATTENDANCE APP: run this ONCE in Supabase > SQL Editor > New query > Run
+create extension if not exists pgcrypto with schema extensions;
+
+create table employees(emp_id text primary key, name text not null, gender text, dob date, doj date,
+  mobile text, email text, manager text, status text not null default 'Active',
+  pw_hash text not null, must_change boolean not null default true, is_admin boolean not null default false);
+create table sessions(token uuid primary key default gen_random_uuid(),
+  emp_id text not null references employees on delete cascade, created timestamptz not null default now());
+create table attendance(emp_id text not null references employees on delete cascade, day date not null,
+  in_at timestamptz, out_at timestamptz, primary key(emp_id, day));
+create table leaves(id bigserial primary key, emp_id text not null references employees on delete cascade,
+  type text, from_d date, to_d date, reason text, status text not null default 'Pending');
+
+-- tables are locked: the app can only use the functions below
+alter table employees enable row level security;
+alter table sessions enable row level security;
+alter table attendance enable row level security;
+alter table leaves enable row level security;
+revoke all on all tables in schema public from anon, authenticated;
+
+-- main admin: ID = ADMIN, first password = ChangeMe@123 (must be changed at first login)
+insert into employees(emp_id,name,pw_hash,is_admin)
+values('ADMIN','Main Admin',extensions.crypt('ChangeMe@123',extensions.gen_salt('bf')),true);
+
+create function chk(t uuid, adm boolean default false) returns text
+language plpgsql security definer set search_path=public,extensions as $$
+declare e employees;
+begin
+  select x.* into e from sessions s join employees x using(emp_id)
+   where s.token=t and s.created>now()-interval '7 days';
+  if not found or e.status in ('Resigned','Inactive') then raise exception 'Session expired, please log in again'; end if;
+  if adm and not e.is_admin then raise exception 'Admin only'; end if;
+  return e.emp_id;
+end $$;
+
+create function login(p_id text, p_pw text) returns json
+language plpgsql security definer set search_path=public,extensions as $$
+declare e employees; tk uuid;
+begin
+  select * into e from employees where upper(emp_id)=upper(trim(p_id));
+  if not found or e.status in ('Resigned','Inactive') or e.pw_hash<>crypt(p_pw,e.pw_hash) then
+    perform pg_sleep(1); raise exception 'Invalid Employee ID or password';
+  end if;
+  insert into sessions(emp_id) values(e.emp_id) returning token into tk;
+  return json_build_object('token',tk,'name',e.name,'emp_id',e.emp_id,'admin',e.is_admin,'must_change',e.must_change);
+end $$;
+
+create function change_password(t uuid, old_pw text, new_pw text) returns void
+language plpgsql security definer set search_path=public,extensions as $$
+declare me text:=chk(t);
+begin
+  if length(new_pw)<6 or new_pw=me then raise exception 'New password must be at least 6 characters and not your ID'; end if;
+  update employees set pw_hash=crypt(new_pw,gen_salt('bf')), must_change=false
+   where emp_id=me and pw_hash=crypt(old_pw,pw_hash);
+  if not found then raise exception 'Current password is wrong'; end if;
+end $$;
+
+-- attendance time is taken from the server clock (India time for the date)
+create function mark(t uuid, kind text) returns void
+language plpgsql security definer set search_path=public,extensions as $$
+declare me text:=chk(t); d date:=(now() at time zone 'Asia/Kolkata')::date;
+begin
+  if kind='in' then insert into attendance(emp_id,day,in_at) values(me,d,now()) on conflict do nothing;
+  else update attendance set out_at=now() where emp_id=me and day=d and out_at is null; end if;
+end $$;
+
+create function my_data(t uuid) returns json
+language plpgsql security definer set search_path=public,extensions as $$
+declare me text:=chk(t);
+begin
+  return json_build_object(
+   'att',(select coalesce(json_agg(a),'[]') from attendance a where a.emp_id=me and a.day>current_date-400),
+   'leaves',(select coalesce(json_agg(l order by l.id desc),'[]') from leaves l where l.emp_id=me));
+end $$;
+
+create function apply_leave(t uuid, p_type text, p_from date, p_to date, p_reason text) returns void
+language plpgsql security definer set search_path=public,extensions as $$
+declare me text:=chk(t);
+begin
+  if p_to<p_from then raise exception 'To-date is before from-date'; end if;
+  insert into leaves(emp_id,type,from_d,to_d,reason) values(me,p_type,p_from,p_to,p_reason);
+end $$;
+
+create function a_data(t uuid, d1 date, d2 date) returns json
+language plpgsql security definer set search_path=public,extensions as $$
+begin
+  perform chk(t,true);
+  return json_build_object(
+   'emps',(select coalesce(json_agg(json_build_object('emp_id',emp_id,'name',name,'gender',gender,'dob',dob,'doj',doj,
+        'mobile',mobile,'email',email,'manager',manager,'status',status) order by emp_id),'[]') from employees where not is_admin),
+   'att',(select coalesce(json_agg(a),'[]') from attendance a where a.day between d1 and d2),
+   'leaves',(select coalesce(json_agg(l order by l.id desc),'[]') from leaves l));
+end $$;
+
+-- add / update employees (single or bulk). New employees get password = their Employee ID
+create function a_save(t uuid, rows jsonb) returns int
+language plpgsql security definer set search_path=public,extensions as $$
+declare r jsonb; n int:=0;
+begin
+  perform chk(t,true);
+  for r in select * from jsonb_array_elements(rows) loop
+    insert into employees(emp_id,name,gender,dob,doj,mobile,email,manager,status,pw_hash)
+    values(r->>'emp_id',r->>'name',r->>'gender',nullif(r->>'dob','')::date,nullif(r->>'doj','')::date,
+      r->>'mobile',r->>'email',r->>'manager',coalesce(nullif(r->>'status',''),'Active'),crypt(r->>'emp_id',gen_salt('bf')))
+    on conflict(emp_id) do update set name=excluded.name,gender=excluded.gender,dob=excluded.dob,doj=excluded.doj,
+      mobile=excluded.mobile,email=excluded.email,manager=excluded.manager,status=excluded.status
+      where not employees.is_admin;
+    n:=n+1;
+  end loop;
+  return n;
+end $$;
+
+create function a_del(t uuid, p_id text) returns void
+language plpgsql security definer set search_path=public,extensions as $$
+begin perform chk(t,true); delete from employees where emp_id=p_id and not is_admin; end $$;
+
+create function a_reset(t uuid, p_id text) returns void
+language plpgsql security definer set search_path=public,extensions as $$
+begin perform chk(t,true);
+  update employees set pw_hash=crypt(emp_id,gen_salt('bf')), must_change=true where emp_id=p_id and not is_admin;
+  delete from sessions where emp_id=p_id;
+end $$;
+
+create function a_leave(t uuid, lid bigint, st text) returns void
+language plpgsql security definer set search_path=public,extensions as $$
+begin perform chk(t,true); update leaves set status=st where id=lid; end $$;
+
+-- only the app-facing functions are callable from the web page
+revoke all on all functions in schema public from public, anon, authenticated;
+grant execute on function login(text,text), change_password(uuid,text,text), mark(uuid,text), my_data(uuid),
+  apply_leave(uuid,text,date,date,text), a_data(uuid,date,date), a_save(uuid,jsonb), a_del(uuid,text),
+  a_reset(uuid,text), a_leave(uuid,bigint,text) to anon;
+</script>
 <script>
 /* ====== PASTE YOUR SUPABASE DETAILS HERE (Project Settings > API) ====== */
 const SB_URL="PASTE_PROJECT_URL_HERE", SB_KEY="PASTE_ANON_PUBLIC_KEY_HERE";
@@ -141,6 +275,6 @@ document.addEventListener("click",async e=>{
   }catch(er){msg=er.message;view()}
 });
 document.addEventListener("keydown",e=>{if(e.key==="Enter"&&$("#lp"))$("[data-a=login]").click()});
-if(SB_URL.startsWith("PASTE")){$("#app").innerHTML='<div class="c a">Setup needed: open index.html and paste your Supabase URL and key at the top.</div>'}
+if(SB_URL.startsWith("PASTE")){$("#app").innerHTML='<div class="c"><h2>Setup needed (one time)</h2><ol><li>Create a free project at supabase.com.</li><li>In Supabase open SQL Editor, then New query. Click “Copy SQL” below, paste it there and click Run.</li><li>Open Project Settings, then API. Copy the Project URL and the anon public key.</li><li>Open this index.html in a text editor and paste them at the top (SB_URL and SB_KEY). Save, then upload to GitHub.</li></ol><button class="b" id="cp">Copy SQL</button><pre class="tag" style="white-space:pre-wrap;max-height:240px;overflow:auto">'+esc($("#sql").textContent.trim())+'</pre></div>';$("#cp").onclick=()=>{navigator.clipboard.writeText($("#sql").textContent.trim());$("#cp").textContent="Copied"}}
 else if(U&&U.token&&!U.must_change)load();else view();
 </script></body></html>
